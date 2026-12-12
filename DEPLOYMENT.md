@@ -1,6 +1,6 @@
 # 安装与部署
 
-本项目由浏览器扩展和本机 Node.js 服务组成，当前版本 1.0.4。服务与浏览器应运行在同一台电脑；以下 Windows 操作与仓库自带脚本对应。
+本项目由浏览器扩展和本机 Node.js 服务组成，当前版本 1.1.0。服务与浏览器应运行在同一台电脑；以下 Windows 操作与仓库自带脚本对应。
 
 ## 环境要求
 
@@ -64,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/manage-service.ps1 -
 - 端口占用：确认占用者；管理脚本不会停止不属于本项目的程序。
 - 提交结果未知：先检查平台回执。仅在确定没有提交时使用扩展提供的当前页未确认记录处理功能，避免重复提交。
 
-Edge 更新：打开 `edge://extensions/`，找到本工具并点击“重新加载”，随后刷新课程页面，确认扩展与本地服务版本均为 1.0.4。Chrome 使用 `chrome://extensions/` 完成同样操作。
+Edge 更新：打开 `edge://extensions/`，找到本工具并点击“重新加载”，随后刷新课程页面，确认扩展与本地服务版本均为 1.1.0。Chrome 使用 `chrome://extensions/` 完成同样操作。
 
 更新前停止托管并备份本机 `.env` 与 `data`，更新程序文件后重启服务、重新加载扩展及刷新页面。回退同样保留本机数据；备份包含私人内容，应仅留在本机。
 
@@ -73,8 +73,9 @@ Edge 更新：打开 `edge://extensions/`，找到本工具并点击“重新加
 ```powershell
 node --test test/*.test.mjs
 python scripts/package-release.py
+python scripts/verify-release.py
 ```
 
-2026-11-25 使用 Node.js 24.20.0，**65 项单元测试通过**；隔离浏览器覆盖浮窗拖动/关闭与图片提取。未调用付费模型或向真实课程提交；浏览器夹具结果不代表真实平台完成。
+1.1.0 发布检查：Node.js 24.20.0 下 76 项单元测试通过。
 
 打包生成上一级目录中的版本 ZIP 与项目内的 `release-files.json`，校验每个文件 SHA-256、归档完整性和当前配对令牌排除。发布只使用白名单归档内容；不上传整个工作目录。`.env`、`data/`、真实课程截图及 `live-*` 联调记录不进入归档。第三方资源说明见 `extension/vendor/THIRD_PARTY_LICENSES.md`。

@@ -18,7 +18,8 @@ if (!process.argv.includes('--without-live-font')) {
 }
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 if(font)assert.equal(sha256(font), 'e11d1befc5b496e0d827f116ca0e73867ccb4d0728f50dcdba08684f735ed93b');
-assert.equal(sha256(scripts[0]), provenance.library.sha256);
+// The upstream digest uses CRLF; Git may checkout the same source with LF.
+assert.equal(sha256(scripts[0].replace(/\r?\n/g, '\r\n')), provenance.library.sha256);
 assert.equal(sha256(scripts[1]), provenance.table.shippedSha256);
 const dataContext = vm.createContext({});
 vm.runInContext(scripts[1], dataContext);
@@ -191,18 +192,19 @@ try {
   assert.equal(await automatic.evaluate(()=>calls),1);
   assert.ok((await automatic.evaluate(()=>sent[0].text)).includes(decoded));
   assert.ok((await automatic.evaluate(()=>sent[0].text)).includes(code));
-  const fallback = await pageWith(question('低置信度复核失败后继续'),null);
+  const fallback = await pageWith(question('低置信度复核失败后跳过'),null);
   await runContent(fallback,{answers:[{id:'1',values:['B'],confidence:.4,explanation:'first answer'}],
     review:{attempted:true,threshold:.85,outcomes:[{id:'1',status:'failed'}]}});
-  await fallback.waitForFunction(()=>submits===1);
+  await fallback.waitForFunction(()=>window.lastReport?.mode==='skipped');
+  assert.equal(await fallback.evaluate(()=>submits),0);
   assert.equal(await fallback.evaluate(()=>calls),1);
-  assert.deepEqual(await fallback.locator('input[type=radio]').evaluateAll(nodes=>nodes.map(node=>node.checked)),[false,true]);
+  assert.deepEqual(await fallback.locator('input[type=radio]').evaluateAll(nodes=>nodes.map(node=>node.checked)),[false,false]);
   const unreviewed = await pageWith(question('未复核的低置信度答案'),null);
   await runContent(unreviewed,{answers:[{id:'1',values:['B'],confidence:.4,explanation:'first answer'}]});
-  await unreviewed.waitForFunction(()=>window.lastReport?.mode==='blocked');
-  assert.match(await unreviewed.evaluate(()=>lastReport.status),/尚未完成复核/);
+  await unreviewed.waitForFunction(()=>window.lastReport?.mode==='skipped');
+  assert.match(await unreviewed.evaluate(()=>lastReport.status),/待复核/);
   assert.equal(await unreviewed.evaluate(()=>submits),0);
-  results.push('低置信度答案经二次复核失败后仍可填写并提交；缺少复核回执仍停止');
+  results.push('复核失败或缺少复核结果时跳过练习，不填写、不提交');
   const unanswered = await pageWith(question('需要上传文件的任务'),null);
   await runContent(unanswered,{answers:[{id:'1',values:['B'],confidence:0,explanation:'缺少完成任务所需的文件'}],
     review:{attempted:true,threshold:.85,outcomes:[{id:'1',status:'inconclusive'}]}});
@@ -213,7 +215,7 @@ try {
   results.push('置信度为零的任务报告为跳过，不填写、不提交且不伪装为完成');
   const blocked = await pageWith(question('<span class="font-cxsecret">坓</span>'),mutated);
   await runContent(blocked);
-  await blocked.waitForFunction(()=>window.lastReport?.mode==='blocked');
+  await blocked.waitForFunction(()=>window.lastReport?.mode==='skipped');
   assert.match(await blocked.evaluate(()=>window.lastReport.status), /第 1 题特殊字体未完整解码/);
   await blocked.waitForTimeout(3500);
   assert.equal(await blocked.evaluate(()=>calls),0);

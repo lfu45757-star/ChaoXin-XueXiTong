@@ -24,7 +24,7 @@ function freshReports(id, state) {
 }
 function reportSummary(frames, owner) {
   // A quiet top frame must not hide active work in a nested task document.
-  const rank = r => owner?.frameId === r.frameId ? 7 : r.busy ? 6 : r.mode === 'submitting' ? 5 : ['media', 'document', 'text'].includes(r.mode) ? 4 : r.mode === 'quiz' ? 3 : ['blocked', 'awaiting-user-playback'].includes(r.mode) ? (r.frameId === 0 ? 1 : 2) : r.frameId === 0 ? 1 : 0;
+  const rank = r => owner?.frameId === r.frameId ? 7 : r.busy ? 6 : r.mode === 'submitting' ? 5 : ['media', 'document', 'text'].includes(r.mode) ? 4 : ['quiz', 'retrying'].includes(r.mode) ? 3 : ['blocked', 'awaiting-user-playback'].includes(r.mode) ? (r.frameId === 0 ? 1 : 2) : r.frameId === 0 ? 1 : 0;
   // Periodic reports from several blocked exercises arrive in a different
   // order every tick. Keep the same task visible until its state changes.
   const selected = [...frames].sort((a, b) => rank(b) - rank(a) || a.frameId - b.frameId)[0];
@@ -100,7 +100,7 @@ async function updateSession(id, update) {
   try { return await operation; }
   finally { if (sessionUpdates.get(id) === operation) sessionUpdates.delete(id); }
 }
-async function api(path, body, tabId, generation) {
+async function api(path, body, tabId, generation, timeoutMs = 240000) {
   const settings = await config();
   if (!settings.token) throw new Error('请先在扩展弹窗填写本地配对令牌');
   if (generation !== undefined && (stoppedTabs.has(tabId) || generation !== (generations.get(tabId) || 0)))
@@ -112,7 +112,8 @@ async function api(path, body, tabId, generation) {
   }
   try {
     const response = await fetch(`http://127.0.0.1:18765${path}`, {
-      method: body ? 'POST' : 'GET', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(path === '/health' ? 4000 : 240000)]),
+      method: body ? 'POST' : 'GET', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(
+        path === '/health' || path === '/event' ? 4000 : Math.max(1, Math.min(240000, timeoutMs)))]),
       headers: { Authorization: `Bearer ${settings.token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {})
     });
@@ -408,6 +409,22 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (!settings.autoDiscuss) throw new Error('自动讨论已关闭');
       return api('/discussion', { topic: message.topic, context: solveContext(message.context, settings) }, tabId, requestGeneration);
     }
+    if (message.type === 'quizRecovery') {
+      // Keep retries scoped to this run across page reloads and MV3 worker restarts.
+      const { key, value, started } = message;
+      if (!/^[a-f0-9]{64}$/.test(key) || started !== state.started ||
+          (value !== null && (value?.key !== key || !Number.isFinite(value.deadline) ||
+            !(value.reason ? ['no-valid-answer', 'exercise-error', 'retry-exhausted'].includes(value.reason) :
+              Number.isFinite(value.retryAt) && [1, 2].includes(value.attempt))))) throw new Error('练习恢复记录无效');
+      await updateSession(tabId, current => {
+        if (!current.enabled || current.started !== started) return current;
+        const records = { ...current.quizRecoveries };
+        delete records[key];
+        if (value) records[key] = value;
+        return { ...current, quizRecoveries: Object.fromEntries(Object.entries(records).slice(-32)) };
+      });
+      return { ok: true };
+    }
     if (message.type === 'claimTask') {
       const lockTab = state.parentTab ?? tabId, frameId = Number.isInteger(state.parentTab) ? -tabId : sender.frameId;
       let owner = locks.get(lockTab);
@@ -428,7 +445,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const settings = await config();
         const context = solveContext(message.context, settings);
         const result = await api('/solve', { questions: message.questions, context,
-          confidenceThreshold: settings.confidence }, tabId, requestGeneration);
+          confidenceThreshold: settings.confidence }, tabId, requestGeneration,
+          Number.isSafeInteger(message.timeoutMs) ? message.timeoutMs : 240000);
         return { ...result, context };
       }
       finally { pending.delete(key); }

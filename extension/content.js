@@ -3,15 +3,30 @@
   const displayText = value => globalThis.ChaoxingStatusText?.(value) ?? String(value || '').slice(0, 160);
   const topFrame = window === window.top;
   let working = false, status = '未开始', mode = 'idle', lastAction = 0, currentRoute = A.routeSignature();
-  let blockedKey = '', skippedQuizKey = '', navigating = false, quizKey = '', filledOnPage = '';
+  let blockedKey = '', navigating = false, quizKey = '', filledOnPage = '';
+  let recovery = null, runId;
+  const retryDelays = [3000, 9000];
+  const quizBudgetMs = 240000;
+  const transientFailure = /超时|暂时|正在处理|尚在处理|连接本地服务|连接中断|图片请求失败|尚未加载|未找到可用的提交按钮|Codex\s*退出码|timed?\s*out|timeout|abort|fetch failed|failed to fetch|network|ECONN|HTTP\s*(408|429|5\d\d)/i;
   let documentSignature = '', documentViewed = false, documentFinish = null;
   let textObservation = null, untrackedTextViewed = false;
   let progress = null, tickActive = false, overlayStatus = '', scheduledTick = null;
   const ownedMedia = new Set();
   const mediaStates = new Map();
   let mediaEpoch = 0, mediaSequence = 0, mediaBusy = false, mediaEnabled = false;
+  async function bounded(promise, ms) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('请求超时')), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   const send = async message => {
-    const reply = await chrome.runtime.sendMessage(message);
+    const limit = message.type === 'solve' ? message.timeoutMs + 1500 :
+      message.type === 'discussion' ? 245000 : message.type === 'fetchQuestionImage' ? 18000 :
+      ['report', 'releaseTask', 'quizRecovery'].includes(message.type) ? 2500 : 10000;
+    const reply = await bounded(chrome.runtime.sendMessage(message), limit);
     if (!reply?.ok) throw new Error(reply?.error || '扩展后台未响应');
     return reply.value;
   };
@@ -22,7 +37,7 @@
     const currentDocumentViewed = viewedPages.length > 0 && documentSignature === documentKey(viewedPages);
     return send({ type: 'report', value: { status, mode, busy: working, url: location.href, quizKey, progress,
       taskTitle: A.workTitle(),
-      ...(mode === 'skipped' && skippedQuizKey === quizKey ? { skipReason: 'no-valid-answer' } : {}),
+      ...(mode === 'skipped' && recovery?.key === quizKey ? { skipReason: recovery.reason } : {}),
       jobTotal: jobs.length, jobDone: jobs.filter(job => job.done).length,
       skippedJobTotal: globalThis.ChaoxingDiscussion?.skippedCount(jobs) || 0,
       trackedJobTotal: A.all('.ans-job-icon').length, ...A.frameState(),
@@ -32,7 +47,8 @@
       untrackedTextViewed: untrackedTextViewed && A.textReading()?.key === textObservation?.key,
       ...(topFrame ? { route: A.routeSignature() } : {}) } }).catch(() => {});
   };
-  const event = (type, detail) => send({ type: 'event', value: { type, detail } }).catch(() => {});
+  // Telemetry must never hold a task lock or delay navigation.
+  const event = (type, detail) => { void send({ type: 'event', value: { type, detail } }).catch(() => {}); };
   const alive = async () => (await send({ type: 'state' })).enabled;
   function requestTick() {
     if (scheduledTick !== null) return;
@@ -174,10 +190,29 @@
     return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
   }
   async function remember(key, value) { await chrome.storage.local.set({ [`quiz:${key}`]: { ...value, at: Date.now() } }); }
-  async function quiz(parsed, config) {
-    mode = 'quiz';
+  function showRecovery(record, total) {
+    mode = record.reason ? 'skipped' : 'retrying';
+    status = record.reason ? record.message + '，已跳过' :
+      `${record.message}，${Math.max(0, Math.ceil((record.retryAt - Date.now()) / 1000))} 秒后重试（${record.attempt}/${retryDelays.length}）`;
+    progress = { kind: 'quiz', phase: mode, current: record.filled, total, filled: record.filled };
+  }
+  function eligible(result, threshold) {
+    return Array.isArray(result?.answers) && result.answers.every(answer =>
+      Number.isFinite(answer.confidence) && answer.confidence > 0 && answer.confidence >= threshold) &&
+      (!result.review?.attempted || (Array.isArray(result.review.outcomes) &&
+        result.review.outcomes.every(item => item.status === 'confirmed')));
+  }
+  async function quiz(parsed, session) {
+    const { config, started } = session, route = currentRoute;
+    const current = () => started === runId && route === A.routeSignature() && parsed.every(q => q.node.isConnected);
+    const sameRun = async () => {
+      const state = await send({ type: 'state' });
+      return state.enabled && state.started === started && route === A.routeSignature();
+    };
     const videoQuiz = parsed.some(q => q.node.classList.contains('ans-videoquiz'));
     const key = await fingerprint(parsed);
+    if (!current()) return;
+    if (quizKey !== key) progress = null;
     quizKey = key;
     let old = (await chrome.storage.local.get(`quiz:${key}`))[`quiz:${key}`];
     const context = A.courseContext();
@@ -196,61 +231,87 @@
       return true;
     };
     if (await finishIfPlatformComplete()) return;
-    if (blockedKey === key) {
-      if (skippedQuizKey === key) { mode = 'skipped'; status = '本题无法给出有效答案，已跳过；平台仍记为未完成'; }
-      return;
-    }
     if (old?.stage === 'submitted') { status = '该任务已有提交记录，等待平台完成标记'; mode = 'awaiting-completion'; return; }
     if (old?.stage === 'submitting' || old?.stage === 'uncertain') {
       // A fresh platform page explicitly saying "待完成" can disprove an old
       // submission intent. Allow one recovery only after a generous grace
       // period; never infer failure from a stale page or missing marker.
       const answers = old.answers;
-      const low = Array.isArray(answers) && answers.filter(answer => answer.confidence < config.confidence);
       const reusable = Array.isArray(answers) && answers.length === parsed.length &&
-        answers.every(answer => Number.isFinite(answer.confidence) && answer.confidence > 0 &&
-          parsed.some(question => question.data.id === answer.id)) && sameContext(old.context) &&
-        (!low.length || (old.review?.attempted === true && old.review.threshold === config.confidence &&
-          Array.isArray(old.review.outcomes) && low.every(answer => old.review.outcomes.some(item => item.id === answer.id))));
+        answers.every(answer => parsed.some(question => question.data.id === answer.id)) &&
+        sameContext(old.context) && eligible(old, config.confidence);
       const freshPending = Number.isFinite(old.at) && performance.timeOrigin > old.at + 1000 &&
         Date.now() - old.at >= 120000 && A.platformWorkPending();
       if (!freshPending || !reusable || recoveryCount >= 1) {
-        status = '上次提交结果尚未确认，请检查平台；不会重复提交'; mode = 'blocked'; return;
+        status = '上次提交结果尚未确认，请检查平台回执'; mode = 'blocked'; progress = null; return;
       }
       recoveryCount = 1;
       old = { ...old, stage: 'filled', recoveryCount };
       await remember(key, old);
       status = '平台刷新后仍显示待完成，自动重试提交一次'; await report();
     }
-    for (const question of parsed.filter(q => q.hasImages && !q.hasEncodedFont && q.data.type !== 'unsupported')) {
-      try { await A.captureQuestionImages(question, url => send({ type: 'fetchQuestionImage', url })); }
-      catch (error) { question.imageError = error.message; }
+    const previous = recovery?.key === key ? recovery : session.quizRecoveries?.[key];
+    if (previous && (previous.reason || previous.retryAt > Date.now())) {
+      recovery = previous; showRecovery(previous, parsed.length); return;
     }
-    const blockedQuestion = parsed.find(q => (!q.data.text && !q.data.images?.length) || q.data.type === 'unsupported' || q.imageError || q.hasEncodedFont);
-    if (blockedQuestion) {
-      const reason = blockedQuestion.imageError ? `图片无法识别（${blockedQuestion.imageError}）` : !blockedQuestion.data.text && !blockedQuestion.data.images?.length ? '题干为空' :
-        blockedQuestion.hasEncodedFont ? '特殊字体未完整解码' : '题型或答题控件未适配';
-      status = `第 ${blockedQuestion.data.id} 题${reason}，请人工处理后继续`; mode = 'blocked'; return;
-    }
-    const reusable = old?.stage === 'filled' && Array.isArray(old.answers) &&
-      (old.answers.every(answer => answer.confidence >= config.confidence) ||
-        (old.review?.attempted === true && old.review.threshold === config.confidence)) &&
-      sameContext(old.context);
+    const deadline = previous?.deadline ?? Date.now() + quizBudgetMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const saveRecovery = async value => {
+      recovery = value;
+      if (started !== undefined) await send({ type: 'quizRecovery', key, started, value }).catch(() => {});
+    };
+    const defer = async (message, retry = false, reason = 'exercise-error') => {
+      if (!current()) return;
+      const attempt = previous?.attempt || 0;
+      const again = retry && attempt < retryDelays.length && remaining() > retryDelays[attempt];
+      const record = { key, message, filled: progress?.filled || 0, deadline,
+        ...(again ? { attempt: attempt + 1, retryAt: Date.now() + retryDelays[attempt] } :
+          { reason: retry ? 'retry-exhausted' : reason }) };
+      showRecovery(record, parsed.length);
+      event(again ? 'retry' : 'skipped', status);
+      await saveRecovery(record);
+    };
+    if (!remaining()) return defer('练习处理超时', true);
+    const reusable = old?.stage === 'filled' && eligible(old, config.confidence) && sameContext(old.context);
     const fillIdentity = key + ':' + JSON.stringify(answerContext);
-    if (reusable && !config.autoSubmit && filledOnPage === fillIdentity) { status = '答案已填写，等待手动提交'; return; }
+    if (reusable && !config.autoSubmit && filledOnPage === fillIdentity) { mode = 'quiz'; status = '答案已填写，等待手动提交'; return; }
+    mode = 'queued';
     const claim = await send({ type: 'claimTask', key });
     if (!claim.ok) { status = '另一任务点正在答题，等待完成'; return; }
-    working = true;
+    working = true; mode = 'quiz';
+    let submitIntent = false;
     try {
+      if (!current()) return;
+      for (const question of parsed) {
+        if (question.hasEncodedFont) return await defer(`第 ${question.data.id} 题特殊字体未完整解码`);
+        if (question.data.type === 'unsupported') return await defer(`第 ${question.data.id} 题暂未适配`);
+        if (question.hasImages) {
+          status = `正在读取第 ${question.data.id} 题图片`;
+          if (!remaining()) return await defer('图片读取超时', true);
+          try {
+            await bounded(A.captureQuestionImages(question, url => {
+              if (!current() || !remaining()) throw new Error('图片读取超时');
+              return send({ type: 'fetchQuestionImage', url });
+            }), Math.min(45000, remaining()));
+          } catch (error) {
+            return await defer(`第 ${question.data.id} 题图片读取失败`, transientFailure.test(error.message));
+          }
+        }
+        if (!question.data.text && !question.data.images?.length) return await defer(`第 ${question.data.id} 题题干为空`, true);
+      }
       progress = { kind: 'quiz', phase: 'solving', current: 0, total: parsed.length, filled: 0 };
       status = `正在获取 ${parsed.length} 道练习答案，等待题库查询和 AI 解答结果`; await report();
+      if (!(await sameRun()) || !current()) return;
+      if (!remaining()) return await defer('练习处理超时', true);
       const result = reusable ? { answers: old.answers, sources: old.sources, review: old.review } :
-        await send({ type: 'solve', key, context, questions: parsed.map(q => q.data) });
+        await send({ type: 'solve', key, context, timeoutMs: remaining(), questions: parsed.map(q => q.data) });
+      if (!current()) return;
       if (await finishIfPlatformComplete()) return;
+      if (!remaining()) return await defer('练习处理超时', true);
       const solutionContext = result.context || answerContext;
       const currentSettings = async () => {
         const state = await send({ type: 'state' });
-        if (!state.enabled) return null;
+        if (!current() || !state.enabled || state.started !== started) return null;
         if (!sameContext(effectiveContext(A.courseContext(), state.config), solutionContext)) {
           status = '解题期间课程或语言设置已变化，等待重新解答'; mode = 'quiz'; return null;
         }
@@ -260,20 +321,9 @@
       if (!latestConfig) return;
       if (!Array.isArray(result.answers) || result.answers.length !== parsed.length ||
           result.answers.some(a => !Number.isFinite(a.confidence) || a.confidence <= 0)) {
-        status = '本题无法给出有效答案，已跳过；平台仍记为未完成'; mode = 'skipped';
-        skippedQuizKey = key; blockedKey = key;
-        progress = { kind: 'quiz', phase: 'skipped', current: 0, total: parsed.length, filled: 0 };
-        await event('blocked', status); return;
+        return await defer('练习缺少有效答案', false, 'no-valid-answer');
       }
-      const lowAnswers = result.answers.filter(answer => answer.confidence < latestConfig.confidence);
-      if (lowAnswers.length) {
-        const outcomes = result.review?.outcomes;
-        if (result.review?.attempted !== true || result.review.threshold !== latestConfig.confidence ||
-            !Array.isArray(outcomes) || lowAnswers.some(answer => !outcomes.some(item => item.id === answer.id))) {
-          status = '低置信度答案尚未完成复核，已暂停提交'; mode = 'blocked'; blockedKey = key; await event('blocked', status); return;
-        }
-        status = `已复核，仍有 ${lowAnswers.length} 道低置信度题，继续填写并提交`; await report();
-      }
+      if (!eligible(result, latestConfig.confidence)) return await defer('练习答案待复核');
       // Preflight the whole batch before mutating any question. Then expose
       // each verified DOM update immediately, without claiming submission.
       A.validateAnswers(parsed, result.answers);
@@ -281,12 +331,13 @@
         if (!(await currentSettings()) || !question.node.isConnected) return;
         const source = result.sources?.find(item => item.id === question.data.id);
         const reviewed = result.review?.outcomes?.find(item => item.id === question.data.id);
-        const sourceLabel = reviewed?.status === 'confirmed' ? 'AI 二次核对通过' : reviewed ?
-          'AI 二次核对未确认，低置信度' : source?.source === 'conflict' ? '题库与 AI 答案有冲突' :
+        const sourceLabel = reviewed?.status === 'confirmed' ? 'AI 二次核对通过' :
+          source?.source === 'conflict' ? '题库与 AI 答案有冲突' :
           source?.provider === 'daxuesoutijiang' ? '大学搜题酱（AI 已核对）' :
             source?.source === 'question_bank' ? '本地或自有题库' : 'AI 答案';
         progress = { kind: 'quiz', phase: 'filling', current: index + 1, total: parsed.length, questionId: question.data.id, filled: index, source: sourceLabel };
         status = `正在填写第 ${index + 1}/${parsed.length} 题`; await report();
+        if (!current()) return;
         A.applyAnswers([question], result.answers);
         let badge = question.node.querySelector('[data-cx-agent-answer-progress]');
         if (!badge) {
@@ -303,38 +354,46 @@
       filledOnPage = key + ':' + JSON.stringify(solutionContext);
       await remember(key, { stage: 'filled', answers: result.answers, context: solutionContext, recoveryCount,
         ...(result.sources ? { sources: result.sources } : {}), ...(result.review ? { review: result.review } : {}) });
-      if (!latestConfig.autoSubmit) { status = '答案已填写，等待手动提交'; return; }
+      if (!latestConfig.autoSubmit) {
+        if (previous) await saveRecovery(null);
+        status = '答案已填写，等待手动提交'; return;
+      }
       const submit = A.submitButton();
       if (!submit) throw new Error('未找到可用的提交按钮');
       const submitConfig = await currentSettings();
       if (!submitConfig) return;
       if (!submitConfig.autoSubmit) { status = '答案已填写，等待手动提交'; return; }
+      if (!eligible(result, submitConfig.confidence)) return await defer('练习答案待复核');
       if (await finishIfPlatformComplete()) return;
+      if (previous) await saveRecovery(null);
+      if (!current()) return;
       A.prepareClick(submit);
       // Persist intent before clicking, so reloads cannot submit twice.
       await remember(key, { stage: 'submitting', answers: result.answers, context: solutionContext, recoveryCount });
+      submitIntent = true;
+      if (!(await sameRun()) || !current()) return;
       A.safeClick(submit);
       mode = 'submitting';
       progress = { ...progress, phase: 'submitting' };
       status = '已点击提交，正在确认平台结果';
       await report();
-      const deadline = Date.now() + 30000;
-      while (Date.now() < deadline) {
-        if (!(await alive())) return;
+      const receiptDeadline = Date.now() + 30000;
+      while (Date.now() < receiptDeadline) {
+        if (!(await sameRun())) return;
         if (A.submissionSuccess()) {
           await remember(key, { stage: 'submitted' }); status = '平台已确认提交成功'; mode = 'complete';
           progress = { ...progress, phase: 'submitted' };
           for (const badge of A.all('[data-cx-agent-answer-progress]')) badge.textContent = 'Agent：本任务已由平台确认提交';
-          await event('submitted', key); return;
+          event('submitted', key); return;
         }
         if (videoQuiz) {
           if (A.first(['#spanNotBackPoint', '#spanNot'])) throw new Error('视频题答案未通过，请人工检查');
           if (!parsed.some(q => A.visible(q.node))) {
             await remember(key, { stage: 'submitted' }); status = '视频题已提交，继续播放'; mode = 'complete';
-            await event('submitted', key); return;
+            event('submitted', key); return;
           }
           const next = A.first(['#videoquiz-continue']);
-          if (next) { A.safeClick(next); continue; }
+          if (next) A.safeClick(next);
         }
         A.confirmSubmit(key);
         await new Promise(resolve => setTimeout(resolve, 1000));
@@ -342,7 +401,14 @@
       await remember(key, { stage: 'uncertain', answers: result.answers, context: solutionContext, recoveryCount });
       throw new Error('提交结果未确认，已停止重复提交，请检查平台');
     } catch (error) {
-      blockedKey = key; status = error.message; mode = 'blocked'; await event('blocked', status);
+      if (!(await sameRun().catch(() => false)) || !current()) return;
+      if (submitIntent) {
+        status = '提交结果未确认，请检查平台回执'; mode = 'blocked'; progress = null;
+        event('blocked', status);
+      } else {
+        const retry = transientFailure.test(error.message);
+        await defer(retry ? '练习请求暂未成功' : '练习处理失败', retry);
+      }
     } finally {
       working = false;
       await send({ type: 'releaseTask', key }).catch(() => {});
@@ -371,7 +437,7 @@
     // counts must not keep the chapter on its previous task.
     const active = markersComplete || noTaskChapter ? null : children.find(f => f.mode === 'submitting') ||
       children.find(f => f.busy && f.mode !== 'blocked' && f.mode !== 'skipped') ||
-      children.find(f => ['quiz', 'media', 'document', 'text', 'discussion'].includes(f.mode)) ||
+      children.find(f => ['quiz', 'retrying', 'media', 'document', 'text', 'discussion'].includes(f.mode)) ||
       children.find(f => f.mode === 'awaiting-user-playback') ||
       children.find(f => f.mode === 'blocked');
     if (active) {
@@ -399,10 +465,10 @@
       if (!(await alive())) return;
       A.prepareClick(next);
       const before = A.routeSignature(), card = A.text(A.currentCard());
-      status = chapter.skippedWorkCount ? '无法作答的练习已跳过，平台未完成标记保留；正在进入下一任务' :
+      status = chapter.skippedWorkCount ? '已跳过待处理练习，正在进入下一任务' :
         skippedJobs ? '讨论已处理或跳过，平台未完成标记保留；正在进入下一任务' :
           noTaskChapter ? '当前章节没有任务点，正在进入下一节' : '任务已完成，正在进入下一任务'; lastAction = Date.now();
-      await event('next', A.text(next)); A.safeClick(next); navigating = true;
+      event('next', A.text(next)); A.safeClick(next); navigating = true;
       try {
         let deadline = Date.now() + 12000, confirmed = false;
         while (Date.now() < deadline) {
@@ -420,7 +486,7 @@
             const platformDone = currentChapter.ready && currentChapter.cards?.jobTotal > 0 &&
               currentChapter.cards.jobDone === currentChapter.cards.jobTotal && currentChapter.cards.trackedJobTotal === currentChapter.cards.jobTotal;
             const busyFrame = currentFrames.some(frame => frame.busy ||
-              ['quiz','submitting','media','document','discussion','awaiting-user-playback'].includes(frame.mode) ||
+              ['quiz','retrying','submitting','media','document','discussion','awaiting-user-playback'].includes(frame.mode) ||
               (frame.mode === 'blocked' && !platformDone));
             if ((!ignored && !currentChapter.skippedWorkCount) || done + ignored !== total || busyFrame || !currentChapter.ready) {
               status = '平台提示仍有未完成任务，当前条件不允许自动跳过，请检查任务状态'; mode = 'blocked'; blockedKey = 'navigation'; return;
@@ -528,14 +594,15 @@
     let entered = false;
     try {
       const state = await send({ type: 'state' });
+      if (runId !== state.started) { runId = state.started; recovery = null; }
       overlayStatus = topFrame && state.enabled ? state.last || '' : '';
       if (!state.enabled) {
         mediaEnabled = false; resetMedia();
-        status = '已停止；在扩展弹窗开始托管'; mode = 'idle'; blockedKey = ''; skippedQuizKey = ''; navigating = false;
+        status = '已停止；在扩展弹窗开始托管'; mode = 'idle'; blockedKey = ''; recovery = null; navigating = false;
         textObservation = null; untrackedTextViewed = false; progress = null; return;
       }
       mediaEnabled = true;
-      if (A.routeSignature() !== currentRoute) { resetMedia(); currentRoute = A.routeSignature(); blockedKey = ''; skippedQuizKey = ''; quizKey = ''; lastAction = Date.now(); navigating = false; textObservation = null; untrackedTextViewed = false; progress = null; }
+      if (A.routeSignature() !== currentRoute) { resetMedia(); currentRoute = A.routeSignature(); blockedKey = ''; recovery = null; quizKey = ''; lastAction = Date.now(); navigating = false; textObservation = null; untrackedTextViewed = false; progress = null; }
       if ([...mediaStates.values()].some(entry => entry.active && (entry.source !== mediaSource(entry.item) || !entry.item.isConnected))) resetMedia();
       if (tickActive || working || navigating || mediaBusy) return;
       tickActive = true; entered = true;
@@ -554,7 +621,7 @@
       if (!reading) { textObservation = null; untrackedTextViewed = false; }
       const parsed = A.parseQuestions();
       if (parsed.length) {
-        await quiz(parsed, state.config);
+        await quiz(parsed, state);
         if (mode === 'complete' || mode === 'awaiting-completion') await advance(state.config, mode === 'complete');
         return;
       }

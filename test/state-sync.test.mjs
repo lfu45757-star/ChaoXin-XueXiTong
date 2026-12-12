@@ -51,6 +51,24 @@ test('子帧逐题进度立即保存，顶层心跳不能盖掉，后台重启�
   assert.equal(restarted.power.at(-1), 'release');
 });
 
+test('同轮刷新和后台重启保留重试进度；新一轮不接收旧记录', async () => {
+  const key = 'a'.repeat(64), started = 123;
+  const f = await setup({ sessions: { 'tab:7': { enabled: true, started } } });
+  const record = { key, attempt: 1, deadline: Date.now() + 240000, retryAt: Date.now() + 3000 };
+  const msg = { type: 'quizRecovery', started, key, value: record };
+  assert.equal((await f.send(msg, 2)).ok, true);
+  await f.update(7, { status: 'loading' });
+  const restarted = await setup({ sessions: f.sessions, local: f.local });
+  assert.deepEqual((await restarted.send({ type: 'state' }, 4)).value.quizRecoveries[key], record);
+  assert.equal((await restarted.send({ ...msg, value: null }, 4)).ok, true);
+  assert.equal((await restarted.send({ type: 'state' }, 4)).value.quizRecoveries[key], undefined);
+  await restarted.send(msg, 4);
+  await restarted.send({ type: 'control', tabId: 7, enabled: false });
+  await restarted.send({ type: 'control', tabId: 7, enabled: true });
+  assert.equal((await restarted.send(msg, 4)).ok, false);
+  assert.equal((await restarted.send({ type: 'state' }, 4)).value.quizRecoveries, undefined);
+});
+
 test('过期报告明确标记 stale，页面加载清除旧进度但保持托管', async () => {
   const f = await setup({ sessions: { 'tab:7': { enabled: true, course: 'fixture', last: '旧进度',
     frames: [{ frameId: 2, at: Date.now() - 20000, status: '旧进度', mode: 'quiz' }] } } });

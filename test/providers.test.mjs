@@ -107,11 +107,11 @@ test('配置接口要求认证、持久化密钥但不回传，修改配置使�
   assert.equal((await response.json()).hasApiKey, false);
 });
 
-test('solve 按当前门槛复核低置信度答案并缓存复核结果', async t => {
+test('solve 仅缓存已确认的复核结果，下一轮可以重新获取待复核的答案', async t => {
   const calls = [];
   const { post } = await start(t, { solver: async (_questions, options) => {
     calls.push(options.review === true);
-    return { answers: [{ ...answer, confidence: options.review ? .6 : .5 }] };
+    return { answers: [{ ...answer, confidence: options.review ? (calls.length === 2 ? .6 : .95) : .5 }] };
   } });
   const request = { questions: [question], confidenceThreshold: .9 };
   const first = await (await post('/solve', request)).json();
@@ -119,8 +119,10 @@ test('solve 按当前门槛复核低置信度答案并缓存复核结果', async
   assert.equal(first.answers[0].confidence, .6);
   assert.deepEqual(first.review.outcomes, [{ id: 'q1', status: 'inconclusive' }]);
   const second = await (await post('/solve', request)).json();
-  assert.deepEqual(second, first);
-  assert.deepEqual(calls, [false, true]);
+  assert.equal(second.answers[0].confidence, .95);
+  assert.equal(second.review.outcomes[0].status, 'confirmed');
+  assert.deepEqual(await (await post('/solve', request)).json(), second);
+  assert.deepEqual(calls, [false, true, false, true]);
   assert.equal((await post('/solve', { ...request, confidenceThreshold: 2 })).status, 400);
 });
 

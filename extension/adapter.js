@@ -507,7 +507,8 @@
         const children = module?.childFrameUrls?.map(childUrl => reports.find(report =>
           fresh(report) && sameFrameUrl(report.url, childUrl))).filter(Boolean) || [];
         if (children.some(report => report.submissionConfirmed)) return true;
-        if (children.some(report => report.mode === 'skipped' && report.skipReason === 'no-valid-answer' &&
+        if (children.some(report => report.mode === 'skipped' && !report.busy &&
+          ['no-valid-answer', 'exercise-error', 'retry-exhausted'].includes(report.skipReason) &&
           /^[a-f0-9]{64}$/.test(report.quizKey || ''))) { skipped.push(moduleUrl); return true; }
         return false;
       });

@@ -53,6 +53,10 @@ test('HTTP 配对、真实请求解析、答案去重、事件记录', async t =
   assert.equal((await fetch(base + '/solve', { method: 'POST', headers, body: JSON.stringify({ questions: [] }) })).status, 400);
   assert.equal((await fetch(base + '/event', { method: 'POST', headers, body: JSON.stringify({ type: 'submitted', detail: 'fixture-only' }) })).status, 200);
   assert.equal(JSON.parse((await readFile(logPath, 'utf8')).trim()).detail, 'fixture-only');
+  for (const type of ['retry', 'skipped']) {
+    assert.equal((await fetch(base + '/event', { method: 'POST', headers, body: JSON.stringify({ type, detail: 'fixture-only' }) })).status, 200);
+  }
+  assert.deepEqual((await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line).type), ['submitted', 'retry', 'skipped']);
 });
 
 test('并发请求不会启动多个 agent', async t => {

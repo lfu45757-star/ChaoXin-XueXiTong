@@ -114,7 +114,7 @@ try {
     return p;
   }
   const low = await scenario(fixture + '<button onclick="window.submitted=true">提交</button>', { confidence: 0.5 });
-  await low.waitForFunction(() => events.some(e=>e.type==='blocked'));
+  await low.waitForFunction(() => events.some(e=>e.type==='skipped'));
   assert.equal(await low.evaluate(() => !!window.submitted), false);
   assert.equal(await low.locator('.check_answer').count(), 0);
   results.push('低置信度答案不会填写或提交'); await low.close();

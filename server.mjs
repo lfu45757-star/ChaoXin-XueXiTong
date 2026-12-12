@@ -65,7 +65,7 @@ export function createAgentServer({ token, solver = solve, logPath = join(root, 
         } finally { configuring = false; }
       }
       if (req.url === '/event') {
-        if (!['started', 'stopped', 'submitted', 'next', 'blocked', 'checkpoint_reset'].includes(body.type)) throw new Error('事件类型无效');
+        if (!['started', 'stopped', 'submitted', 'next', 'blocked', 'retry', 'skipped', 'checkpoint_reset'].includes(body.type)) throw new Error('事件类型无效');
         await appendFile(logPath, JSON.stringify({ at: new Date().toISOString(), type: body.type,
           detail: redactSecrets(body.detail, [config.apiKey, env.AGENT_API_KEY, env.QUESTION_BANK_API_KEY, token]).slice(0, 1000) }) + '\n');
         return json(res, 200, { ok: true });
@@ -116,7 +116,8 @@ export function createAgentServer({ token, solver = solve, logPath = join(root, 
         const answer = threshold === undefined ? initial : await reviewLowConfidence(questions, initial, { solver,
           threshold, signal: abort.signal, context, env: options.env });
         // A temporary bank outage must not suppress another lookup on retry.
-        if (answer.lookup?.status !== 'unavailable') {
+        if (answer.lookup?.status !== 'unavailable' && answer.answers.every(a => a.confidence > 0) &&
+            !answer.review?.outcomes?.some(item => item.status !== 'confirmed')) {
           if (cache.size >= 100) cache.delete(cache.keys().next().value);
           cache.set(key, answer);
         }

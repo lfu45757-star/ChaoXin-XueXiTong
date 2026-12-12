@@ -72,7 +72,7 @@ try {
   await stopped.close();
 
   const invalid = await scenario({ invalid: true });
-  await invalid.waitForFunction(() => reports.some(report => report.mode === 'blocked'));
+  await invalid.waitForFunction(() => reports.some(report => report.mode === 'skipped' && report.skipReason === 'exercise-error'));
   assert.equal(await invalid.locator('input:checked').count(), 0);
   assert.equal(await invalid.locator('[data-cx-agent-answer-progress]').count(), 0);
   results.push('An invalid later answer fails whole-batch preflight before any question is changed');

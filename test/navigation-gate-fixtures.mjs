@@ -73,11 +73,19 @@ const specs = [
   { name: 'cross-origin completed work marker is checked before solving its still-visible question', html: completedWorkTask,
     injectCards: true, injectWorkQuestion: true, workCrossOrigin: true, checkBeforeParse: true, expectedClicks: 1 },
   { name: 'another completed marker cannot suppress an unfinished work question', html: done + pendingWorkTask,
-    injectCards: true, injectWorkQuestion: true, expectedSolves: 1 },
+    injectCards: true, injectWorkQuestion: true, pendingSolve: true, expectedSolves: 1 },
+  { name: 'failed work releases its slot and advances exactly once', html: done + pendingWorkTask,
+    injectCards: true, injectWorkQuestion: true, expectedSolves: 1, expectedClicks: 1, expectedSkip: true },
   { name: 'completed native work marker overrides a stale blocked child report', html: completedWorkTask, injectCards: true,
     seeds: [{ ...skippedWorkReports[1], mode: 'blocked', skipReason: undefined }], expectedClicks: 1 },
   { name: 'unanswerable work advances while its own task marker stays pending', html: done + pendingWorkTask,
     injectCards: true, seeds: skippedWorkReports, expectedClicks: 1 },
+  ...['exercise-error','retry-exhausted'].map(skipReason => ({
+    name: skipReason + ' advances only the matching pending work', html: done + pendingWorkTask, injectCards: true,
+    seeds: [skippedWorkReports[0], { ...skippedWorkReports[1], skipReason }], expectedClicks: 1
+  })),
+  { name: 'waiting for retry does not advance', html: done + pendingWorkTask, injectCards: true,
+    seeds: [skippedWorkReports[0], { ...skippedWorkReports[1], mode: 'retrying' }] },
   { name: 'skipped work never hides an unrelated pending task', html: done + pendingWorkTask + pendingHidden,
     injectCards: true, seeds: skippedWorkReports },
   { name: 'completed cards markers plus a fresh successful actual work document advance once', html: completedWorkTask, injectCards: true, injectWorkDocument: true, expectedClicks: 1 }
@@ -135,7 +143,7 @@ async function check(spec) {
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
     });
     await page.goto(origin + '/mycourse/studentstudy?courseid=fixture&chapterId=fixture-chapter');
-    await page.evaluate(({ seeds, skippedDiscussion, discussionKey }) => {
+    await page.evaluate(({ seeds, skippedDiscussion, discussionKey, pendingSolve }) => {
       window.enabled = true; window.nextClicks = 0; window.cardClicks = 0; window.solverCalls = 0; window.fixtureEvents = []; window.fixtureReports = new Map();
       for (const seed of seeds) fixtureReports.set(seed.frameId, { ...seed, at: Date.now() - (seed.ageMs || 0) });
       window.fixtureSend = async (message, frameId) => {
@@ -144,11 +152,15 @@ async function check(spec) {
         if (message.type === 'reports') return { ok: true, value: [...fixtureReports.values()].filter(report => Date.now() - report.at < 12000) };
         if (message.type === 'discussionStatus') return { ok: true, value: skippedDiscussion ? { [discussionKey]: { status: 'skipped', reason: 'fixture entry unavailable' } } : {} };
         if (message.type === 'event') { fixtureEvents.push(message.value); return { ok: true, value: { ok: true } }; }
-        if (message.type === 'solve') { solverCalls++; throw new Error('Navigation fixture must never solve or submit a quiz'); }
+        if (message.type === 'solve') {
+          solverCalls++;
+          if (pendingSolve) return new Promise(() => {});
+          throw new Error('答案包含不存在的选项');
+        }
         return { ok: true, value: { ok: true } };
       };
       window.chrome = { storage: { local: { get: async () => ({}), set: async () => {} } }, runtime: { sendMessage: message => fixtureSend(message, 0) } };
-    }, { seeds: spec.seeds || [], skippedDiscussion: spec.skippedDiscussion, discussionKey });
+    }, { seeds: spec.seeds || [], skippedDiscussion: spec.skippedDiscussion, discussionKey, pendingSolve: spec.pendingSolve });
     if (spec.injectCards) {
       const frame = page.frames().find(frame => { try { return new URL(frame.url()).pathname === cardsPath; } catch { return false; } });
       assert.ok(frame, 'native cards document loaded');
@@ -184,6 +196,10 @@ async function check(spec) {
       liveMarkerSnapshot: (() => { try { const doc = document.getElementById('iframe').contentDocument; return [...doc.querySelectorAll('.ans-job-icon')].map(icon => ({ hiddenParent: !icon.parentElement.getClientRects().length, ownAttachDone: !!icon.closest('.ans-attach-ct')?.classList.contains('ans-job-finished') })); } catch { return null; } })()
     }));
     assert.equal(observation.solverCalls, spec.expectedSolves || 0);
+    if (spec.expectedSkip) {
+      assert.equal(observation.events.filter(e => e.type === 'skipped').length, 1);
+      assert.ok(observation.liveReports.some(r => r.mode === 'skipped' && !r.busy && r.skipReason === 'exercise-error'));
+    }
     if (spec.checkBeforeParse) assert.ok(observation.liveReports.some(report =>
       new URL(report.url).pathname === workDocumentPath && report.mode === 'complete'), 'completed work child skipped parsing');
     assert.equal(observation.nextClicks, spec.expectedClicks || 0, spec.name);
